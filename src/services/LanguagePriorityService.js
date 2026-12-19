@@ -185,14 +185,18 @@ function isEnglish(value) {
  * Tokens that name nothing we know, duplicates, blanks and malformed input are
  * all dropped silently — a config typo must never break the stream list.
  */
-function parseLanguagePriority(config) {
+/**
+ * Normalizes the raw config value into an ordered list of canonical language
+ * keys, keeping English and deduplicating in first-seen order.
+ *
+ * Returns [] for absent, malformed, or unsupported input (including 'none').
+ */
+function parseSelectedLanguages(value) {
   try {
-    const raw = typeof config === 'string'
-      ? config
-      : (config && typeof config === 'object' ? config.languages : null);
+    const raw = typeof value === 'string'
+      ? value
+      : (value && typeof value === 'object' && !Array.isArray(value) ? value.liveLanguages ?? value.languages : value);
 
-    // Tolerate a client that sends a JSON array instead of the documented
-    // comma-separated string.
     const tokens = Array.isArray(raw)
       ? raw
       : (typeof raw === 'string' ? raw.split(',') : []);
@@ -201,13 +205,23 @@ function parseLanguagePriority(config) {
     const seen = new Set();
     for (const token of tokens) {
       const canonical = canonicalLanguage(token);
-      if (!canonical) continue;      // unknown token — ignore harmlessly
-      if (canonical === ENGLISH) continue; // English is always ranked first anyway
-      if (seen.has(canonical)) continue;   // keep the FIRST mention's position
+      if (!canonical) continue;
+      if (seen.has(canonical)) continue;
       seen.add(canonical);
       ordered.push(canonical);
     }
     return ordered;
+  } catch (_) {
+    return [];
+  }
+}
+
+function parseLanguagePriority(config) {
+  try {
+    const raw = typeof config === 'string'
+      ? config
+      : (config && typeof config === 'object' ? config.languages : null);
+    return parseSelectedLanguages(raw).filter(canonical => canonical !== ENGLISH);
   } catch (_) {
     return [];
   }
@@ -324,7 +338,16 @@ function getVavooClusterRank(stream) {
  *   8. CDN tier: clean direct CDN before cloaked/worker streams
  *   9. rankScore = score*0.8 + speedScore*0.2
  */
-function compareStreams(a, b, priorities) {
+function hasExplicitLanguage(config) {
+  if (parseLanguagePriority(config).length > 0) return true;
+  const raw = typeof config === 'string'
+    ? config
+    : (config && typeof config === 'object' ? config.languages : null);
+  const tokens = Array.isArray(raw) ? raw : (typeof raw === 'string' ? raw.split(',') : []);
+  return tokens.some(token => isEnglish(token));
+}
+
+function compareStreams(a, b, priorities, explicitLanguage = Boolean(priorities?.length)) {
   try {
     const aIsDirect = a && a.name === DIRECT_STREAM_NAME ? 1 : 0;
     const bIsDirect = b && b.name === DIRECT_STREAM_NAME ? 1 : 0;
@@ -388,6 +411,7 @@ module.exports = {
   ENGLISH,
   DIRECT_STREAM_NAME,
   LANGUAGE_ALIASES,
+  parseSelectedLanguages,
   parseLanguagePriority,
   languageRank,
   canonicalLanguage,
@@ -396,6 +420,7 @@ module.exports = {
   streamFormatTier,
   getResolutionRank,
   getVavooClusterRank,
+  hasExplicitLanguage,
   compareStreams,
   // Exported for tests: the fold is the single place the matching semantics of
   // every alias lookup are defined.

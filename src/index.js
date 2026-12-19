@@ -58,6 +58,37 @@ const app = express();
 
 app.set('trust proxy', true);
 app.use(cors());
+app.use((req, _res, next) => {
+  try {
+    container.resolve('usageStatsService').recordRequest(req);
+  } catch (_) {}
+  next();
+});
+
+// ─── Sign-in gate for the web pages ──────────────────────────────────────────
+// When accounts and at least one sign-in method are configured, the dashboard,
+// configure and status pages need a signed-in session. Addon/API URLs
+// (manifest, catalog, stream, /api/*) stay open so installed devices keep
+// working. Runs before express.static.
+{
+  const authModule = require('./auth');
+  const gateAuth = authModule.getAuth();
+  const hasAuthProviders = authModule.hasSignInMethods(gateAuth);
+  if (gateAuth.service && !hasAuthProviders) {
+    console.warn('[auth] AUTH_TOKEN_PEPPER/AUTH_ENCRYPTION_KEY are set, but no sign-in method is configured; page sign-in gate stays off.');
+  }
+  const PAGE = /^\/(?:index\.html|configure(?:\.html)?|status(?:\.html)?)?$|^\/[^/]+\/configure$/;
+  app.use((req, res, next) => {
+    if (hasAuthProviders && req.path === '/configure.html') return res.redirect(301, '/configure' + req.url.slice(req.path.length));
+    if (!hasAuthProviders || (req.method !== 'GET' && req.method !== 'HEAD') || !PAGE.test(req.path)) return next();
+    const { parseCookies } = require('./routes/auth');
+    if (gateAuth.service.getSessionUser(parseCookies(req.headers.cookie).nuvio_session)) {
+      res.setHeader('Cache-Control', 'private, no-cache'); // revalidate (304) but allow back/forward cache
+      return next();
+    }
+    return res.redirect(302, `/account?next=${encodeURIComponent(req.originalUrl)}`);
+  });
+}
 
 // Artwork under /posters is large (the replay hero JPEGs are ~100-200 KB) and
 // rarely changes, but it used to be sent with no-store. That made Cloudflare
@@ -75,16 +106,52 @@ app.use('/posters', express.static(path.join(__dirname, 'public', 'posters'), po
 app.use('/posters', express.static(path.join(__dirname, 'posters'), posterStaticOptions));
 
 // Serve static assets from public (logos, cryptocurrency QR codes, etc.)
-app.use(express.static(path.join(__dirname, '..', 'public')));
-app.use(express.static(path.join(__dirname, 'public')));
-app.use(express.static(path.join(process.cwd(), 'public')));
+// Assets keep their filenames, so they cannot be cached forever. Images change rarely and are cached
+// for a week; CSS/JS are served stale for up to a day while they revalidate in the background, which
+// removes the per-page 304 round trips. HTML is always revalidated.
+const publicStaticOptions = {
+  setHeaders: (res, filePath) => {
+    if (/\.(?:png|jpe?g|webp|svg|ico|gif)$/i.test(filePath)) {
+      res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
+    } else if (/\.(?:css|js)$/i.test(filePath)) {
+      res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=86400');
+    }
+  }
+};
+app.use(express.static(path.join(__dirname, '..', 'public'), publicStaticOptions));
+app.use(express.static(path.join(__dirname, 'public'), publicStaticOptions));
+app.use(express.static(path.join(process.cwd(), 'public'), publicStaticOptions));
 
 app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
 });
 
-app.get(['/configure', '/:config/configure'], (req, res) => {
-  res.sendFile(path.join(__dirname, '..', 'public', 'configure.html'));
+// ─── Accounts / SSO ──────────────────────────────────────────────────────────
+// Must stay above the /api resolver proxy so the OAuth callback is not swallowed.
+const authModule = require('./auth');
+const auth = authModule.getAuth();
+const hasAuthProviders = authModule.hasSignInMethods(auth);
+app.use('/api/auth', require('./routes/auth').createAuthRouter({
+  service: auth.service || { providers: { list: () => [], get: () => null } },
+  config: auth.config,
+  baseUrlFor: (req) => (auth.config.publicUrl || getRequestBaseUrl(req)),
+}));
+app.get(['/account', '/login'], (req, res) => {
+  res.sendFile(path.join(__dirname, '..', 'public', 'account.html'));
+});
+// Resolves device tokens in addon config URLs (/<config>/manifest.json etc.).
+app.use(require('./auth/deviceConfigMiddleware').createDeviceConfigMiddleware({ service: auth.service }));
+
+// With accounts enabled the page gets an extra first step (choose a device). The server marks the
+// document, so the right steps render immediately with no flash and no client-side guessing.
+app.get(['/configure', '/:config/configure'], (req, res, next) => {
+  const file = path.join(__dirname, '..', 'public', 'configure.html');
+  if (!hasAuthProviders) return res.sendFile(file);
+  fs.readFile(file, 'utf8', (err, html) => {
+    if (err) return next(err);
+    res.setHeader('Content-Type', 'text/html; charset=UTF-8');
+    res.send(html.replace('<html lang="en"', '<html lang="en" class="accounts"'));
+  });
 });
 
 app.get('/status', (req, res) => {
@@ -259,8 +326,15 @@ app.get('/api/options', (req, res) => {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cache-Control', 'public, max-age=3600');
+  let languageAliases = {};
+  try {
+    languageAliases = require('./services/LanguagePriorityService').LANGUAGE_ALIASES || {};
+  } catch (_) {
+    languageAliases = {};
+  }
   res.json({
     languages,
+    languageAliases,
     teams,
     englishAlwaysFirst: true,
     replayFilters: [
@@ -307,6 +381,8 @@ app.get('/api/matches', (req, res) => {
   const matches = (cacheService.getMatchesReadOnly ? cacheService.getMatchesReadOnly() : cacheService.getMatches());
   res.json(matches);
 });
+
+app.use(require('./routes/stats'));
 
 // ─── Self-hosted image pipeline ───────────────────────────────────────
 // /img?url=...          → cached upstream image, or a generated category-colored
@@ -889,7 +965,6 @@ app.get('/img', async (req, res) => {
 // absent, all fetches silently use undici — streams continue to work.
 app.use(require('./routes/streamProxy'));
 app.use(require('./routes/manifest'));
-app.use(require('./routes/leafManifest'));
 app.use(require('./routes/scoreZoneStream'));
 app.use(require('./routes/hlsResource'));
 app.use(require('./routes/embed'));
@@ -932,7 +1007,6 @@ const STREAM_PREFIXES = [
   '/api/hls',
   '/hls/resource',
   '/api/soccerfull',
-  '/api/leaf',
   '/api/mp4proxy',
   '/api/fastmp4',
   '/api/scorezone',
@@ -1013,7 +1087,7 @@ app.use((req, res, next) => {
           }
           // Absolute URLs matching known addon stream endpoints. Keep generic
           // CDN /hls/ paths untouched; only /hls/resource belongs to the addon.
-          const streamMatch = url.match(/^(?:https?:\/\/[^\/]+)(\/(?:api\/manifest|api\/dash|api\/mp4proxy|api\/fastmp4|api\/hlschunk|api\/hls|hls\/resource|api\/soccerfull|api\/leaf|api\/scorezone)(?:[?\/].*|\.[A-Za-z0-9]+)?)$/);
+          const streamMatch = url.match(/^(?:https?:\/\/[^\/]+)(\/(?:api\/manifest|api\/dash|api\/mp4proxy|api\/fastmp4|api\/hlschunk|api\/hls|hls\/resource|api\/soccerfull|api\/scorezone)(?:[?\/].*|\.[A-Za-z0-9]+)?)$/);
           if (streamMatch) {
             modified = true;
             return `${effectiveStreamBaseUrl}${streamMatch[1]}`;
@@ -1106,7 +1180,7 @@ function decodeConfigSegment(configStr) {
   }
 }
 app.get('/:config?/manifest.json', (req, res, next) => {
-  const { manifest } = require('./manifest');
+  const { manifest, filterCatalogsBySports } = require('./manifest');
   let parsedConfig = {};
   if (req.params.config) {
     parsedConfig = decodeConfigSegment(req.params.config);
@@ -1139,29 +1213,7 @@ app.get('/:config?/manifest.json', (req, res, next) => {
     if (!newManifest.catalogs.some((c) => c.id === extra.id)) newManifest.catalogs.push(extra);
   }
   
-  if (typeof parsedConfig.sports === 'string' && parsedConfig.sports !== 'all') {
-    const enabledSports = parsedConfig.sports.split(',');
-    
-    // General catalogs to always keep (Your Teams leads first)
-    const keepCatalogs = ['nuvio_sports_teams', 'nuvio_sports_live', 'nuvio_sports_upcoming', 'nuvio_sports_networks', 'nuvio_sports_replays'];
-    
-    // Add specific catalogs based on selection
-    const sportCatalogs = ['football', 'cricket', 'basketball', 'motorsport', 'hockey', 'baseball', 'mma', 'golf', 'tennis', 'rugby', 'american_football', 'darts'];
-    for (const sport of sportCatalogs) {
-      if (enabledSports.includes(sport)) {
-        keepCatalogs.push(`nuvio_sports_${sport}`);
-      }
-    }
-    if (enabledSports.includes('other')) keepCatalogs.push('nuvio_sports_other');
-    
-    newManifest.catalogs = newManifest.catalogs.filter(c => {
-      if (keepCatalogs.includes(c.id)) return true;
-      if (c.id.startsWith('nuvio_sports_replays_')) {
-        return enabledSports.some(sport => c.id.startsWith(`nuvio_sports_replays_${sport}`));
-      }
-      return false;
-    });
-  }
+  newManifest.catalogs = filterCatalogsBySports(newManifest.catalogs, parsedConfig.sports);
   
   // Remove teams catalog if the user hasn't configured any teams
   if (typeof parsedConfig.teams !== 'string' || parsedConfig.teams.trim() === '') {
@@ -1238,7 +1290,8 @@ app.get('/:config?/manifest.json', (req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', '*');
   res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Cache-Control', 'public, max-age=86400');
+  // Account-specific manifests must never be shared via CDN/browser caches.
+  res.setHeader('Cache-Control', req.nuvioUserId ? 'private, no-store' : 'public, max-age=86400');
   res.send(newManifest);
 });
 

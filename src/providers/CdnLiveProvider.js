@@ -262,7 +262,11 @@ class CdnLiveProvider extends BaseProvider {
           let status = 'upcoming';
           if (item.status === 'live' || item.status === 'in') status = 'live';
 
-          const matchTime = item.start ? parseTimezone(item.start, 'UTC') : Date.now();
+          const rawStart = item.start ? String(item.start).trim() : '';
+          const parsedStart = rawStart ? parseTimezone(rawStart, 'UTC') : null;
+          const isDateOnly = Boolean(rawStart) && /^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(rawStart);
+          const kickoffVerified = Boolean(parsedStart && parsedStart > 0 && !isDateOnly && /\d{1,2}:\d{2}|^\d+$/.test(rawStart));
+          const matchTime = parsedStart || Date.now();
 
           matches.push(new MatchEntity({
             id: `cdn_${matchId}`,
@@ -270,6 +274,7 @@ class CdnLiveProvider extends BaseProvider {
             category: category,
             status: status,
             timestamp: matchTime,
+            kickoffVerified,
             sources: [{ source: 'cdnlive', id: matchId }]
           }));
         }
@@ -340,13 +345,14 @@ class CdnLiveProvider extends BaseProvider {
 
           if (playerRes.status === 429 || playerRes.status === 403) {
             const { workerPool } = require('../services/HlsRewriteService');
+            const { signWorkerUrl } = require('../services/WorkerAuth');
             const tried = new Set();
             for (let attempt = 0; attempt < 3; attempt++) {
               const a = workerPool.pick(null, { exclude: tried });
               if (!a || a.tier === 'paid') break;
               tried.add(a.url);
 
-              const edgeUrl = `${a.url}/?action=cdnlive&playerUrl=${encodeURIComponent(url)}`;
+              const edgeUrl = signWorkerUrl(`${a.url}/?action=cdnlive&playerUrl=${encodeURIComponent(url)}`);
               playerRes = await safeFetch(edgeUrl, {
                 headersTimeout: 10000,
                 bodyTimeout: 10000,

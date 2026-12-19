@@ -65,7 +65,7 @@ Worker fleet's job.
 
 | Layer | Lives in | Runtime | Owns |
 |---|---|---|---|
-| L1 | `cloudflare-worker/index.js` (single 547-line file) | Cloudflare Workers, `compatibility-date 2024-01-01` | Byte relay, cloaking-prefix stripping, per-worker budget caps |
+| L1 | `cloudflare-worker/index.js` (single file) | Cloudflare Workers, `compatibility-date 2024-09-23` + `nodejs_compat` | Byte relay, cloaking-prefix stripping, per-worker budget caps |
 | L2 | `src/**` | Node ≥ 22, CommonJS, Express 4 | Protocol surface, aggregation, ranking, playlist rewriting |
 | L2a | `src/services/{ProviderOutbound,SharedOutboundFetch,GuardedOutbound,…}` | Node 22, undici 8 | **Every** external request: URL/DNS validation, egress proxy selection, native/undici transport, redirect policy |
 | L3 | `resolver/src/**` | Node ≥ 22, **ESM**, `curl` on PATH | embed.st `/fetch` handshake, WASM decrypt, CDN relay |
@@ -91,14 +91,15 @@ In order (each step is load-bearing; reordering breaks routes):
 3. Global `unhandledRejection` / `uncaughtException` handlers (`:38`, `:44`).
 4. Handlers bound onto the SDK builder: catalog, meta, stream.
 5. `express()`; `app.set('trust proxy', true)`; `cors()`.
-6. Static roots: `/posters`, then `public/`, `src/public`, `cwd/public`.
-7. Landing/config/donate HTML: `/`, `/configure`, `/:config/configure`, `/donate`.
+6. Page sign-in gate (`hasSignInMethods` from `src/auth/index.js`): when `AUTH_TOKEN_PEPPER` / `AUTH_ENCRYPTION_KEY` and at least one sign-in method (Google OAuth or Discord `/token`) are enabled, `GET`/`HEAD` requests for `/`, `/configure`, `/status` redirect unauthenticated visitors to `/account?next=…`; addon/API URLs stay open.
+7. Static roots: `/posters`, then `public/`, `src/public`, `cwd/public`.
+8. Landing/config/donate HTML & account routes: `/`, `/api/auth/*` (mounted ahead of `deviceConfigMiddleware` and the `/api` resolver proxy), `/account`, `/login`, `deviceConfigMiddleware` (`/<deviceConfig>/…`), `/configure`, `/:config/configure` (adds `class="accounts"` when `hasSignInMethods` is true; `public/configure.html` initializes `window.__accountsOn` synchronously from `html.accounts` and gates Steps 2+, URL publication, install/copy/download handlers, and wizard/sidebar navigation via `isDeviceSetupReady()` / `syncDeviceSetupGate()` until `loadDevice()` confirms a stored `manifestUrl`), `/status`, `/donate`.
 8. `/collections.json` (Nuvio Collections export).
 9. **Internal `/api/*` JSON routes**: `/api/collections/download`, `/api/server-info`,
    `/api/options`, `/api/provider-health`, `/api/worker-budget`, `/api/matches`.
 10. Artwork pipeline: `/img/collection/:sport`, `/img/placeholder`, `/img/date`,
     `/img/sport/:sport`, `/img/match`, `/img/badge`, `/img`.
-11. **Playback routers mounted at root** (`:845-851`): `streamProxy`, `manifest`, `leafManifest`,
+11. **Playback routers mounted at root** (`:845-851`): `streamProxy`, `manifest`,
     `hlsResource`, `embed`, `dash`. Each router declares its own `/api/...` paths.
 12. **Four `/api` layers, in this exact order** (`:854-860`):
     1. `PublicResolverApiGate` — allowlist `/stream` + `/health`, 404 everything else (`:854`)
@@ -251,13 +252,11 @@ Behaviour worth knowing before you touch it:
 
 | Target | Proxy chain | Profile |
 |---|---|---|
-| Leaf (`sports.highfly.to`, `papacito.cfd` except `w1.*`) | `LEAF_PROXY_URL` → `WARP_PROXY_URL` → `DAMITV_PROXY_URL` | `chrome` |
 | DamiTV (`damitv.st`, incl. subdomains) | `WARP_PROXY_URL` → `DAMITV_PROXY_URL` | `vanilla` |
 | everything else | none (direct) | `chrome` |
 
 `options.proxyUrl` (including an explicit `null`) overrides the derived choice for that request and
-its whole redirect chain. `validateLeafManifestUrl` separately admits only `https` `*.papacito.cfd`
-with no credentials/port and ≤16 KiB.
+its whole redirect chain.
 
 ### 3.4 `ProviderOutbound` — the compatibility facade
 
@@ -290,16 +289,18 @@ Caller-supplied dispatchers cannot supply an alternate dial — that is the poin
 | Native transport slots | `NativeGuardedSlot` pool, `MAX_SLOTS = 4` | Process | Capacity exhaustion → `ERR_OUTBOUND_CAPACITY` (503). |
 | Resolver conflict flag | `ResolverConflictState` (`globalThis` symbol) | Process, permanent | Set on child exit 98; `/api` stays 503. |
 | Timing telemetry | `TimingRuntime.relations` | Process | **`null` unless `STREAM_TIMING_EXPERIMENT=true`.** |
+| Accounts, sessions, devices & Discord tokens | `data/accounts.sqlite` (`AUTH_DB_PATH`) | Process + disk (WAL) | Built-in `node:sqlite`. Stores `users`, `identities`, `browser_sessions`, `device_tokens`, and single-use 5-minute `discord_access_tokens` (HMAC-hashed; `interaction_id` retained across 5-minute window). **Gitignored.** |
 | Static catalog data | `src/data/*.json` (`vavoo_channels.json` 1.95 MB, `tv_logos_map.json` 1.23 MB, …) | Tracked | Shipped assets, not caches. |
 
 ### Write path (sync)
 
 ```
 CronService (0 */4 * * *)  →  MatchAggregator.syncMatches()      :1063
-    └─ _fetchProviderMatches(provider, shouldRecord)              :1040
-    └─ _precompute(entity)                                        :683  ← fold once, build squad markers
-    └─ build idIndex → channelNormIndex → tokenIndex → categoryBuckets
-    └─ _sameEventPre(p1, p2)                                      :816  ← identity verification
+    └─ _fetchProviderMatches(provider, shouldRecord)              :1040  ← collect all fresh batches
+    └─ _precompute(entity)                                        :683   ← fold once, squad markers, MotorsportIdentity claim
+    └─ build scheduled motorsport (venueKey, kickoffMs) bucket summaries across full fresh batch
+    └─ build idIndex → channelNormIndex → motorsportBucketIndex → tokenIndex → categoryBuckets
+    └─ _sameEventPre(p1, p2)                                      :816   ← identity verification
     └─ mergeMatches(primary, secondary)                           :976
     └─ carry-forward of unseen-but-recent matches (CARRY_FORWARD_MAX, default 600)
     └─ CacheService.setMatches(matches)
@@ -339,7 +340,6 @@ that can produce duplicate cards, and duplication is preferred over cross-source
 |---|---|---|
 | `/api/manifest`, `/api/manifest.m3u8` | `routes/manifest.js` | Playlist **text** (guarded fetch, `hlsua` selects UA) |
 | `/api/manifest.mpd` | `routes/manifest.js` | MPD **text** (BaseURL injected) |
-| `/api/leaf/manifest.m3u8`, `/api/leaf/live.m3u8`, `/api/leaf/m3u8/*` | `routes/leafManifest.js` | Playlist **text** |
 | `/api/soccerfull/manifest` | `routes/soccerFullManifest.js` | Playlist **text** |
 | `/api/hls/resource/:token/media.ts` | `routes/hlsResource.js` | **307 redirect** after HMAC verification |
 | `/api/dash/*.m3u8` | `routes/dash.js` | Playlist **text** from a signed payload |
@@ -347,6 +347,10 @@ that can produce duplicate cards, and duplication is preferred over cross-source
 | `/api/clearkey/license`, `/api/license` | `routes/manifest.js` | ClearKey licence passthrough |
 | `/watch` | `routes/watch.js` | Player HTML page |
 | `/health` | `routes/health.js` | Status JSON |
+| `/account`, `/login` | `public/account.html` | Sign-in (Google / Access token) & device manager |
+| `/api/auth/providers`, `/me`, `/logout`, `/devices*`, `/:provider/*` | `routes/auth.js` | Account status, Google OAuth + PKCE, device CRUD (`Cache-Control: no-store`) |
+| `/api/auth/discord/interactions` | `routes/auth.js` + `auth/discordInteractions.js` | Ed25519-verified Discord `PING` & `/token` issuance (500 ms SQLite busy cap, 2.5 s deadline) |
+| `/api/auth/access-token/redeem` | `routes/auth.js` | Canonical-origin, rate-limited single-use Discord token redemption -> `nuvio_session` cookie |
 
 Then, for anything left: `PublicResolverApiGate` (allowlist) → `ResolverTrustPolicy` (503 unless
 transport configured) → `ResolverConflictGate` (503 on conflict) → proxy to the resolver.
@@ -485,7 +489,8 @@ no lint** — it builds on the VPS and gates on `node --check dist.next/index.js
 | `src/` (root files) | Entry, DI, manifest, catalog, streams, config | this file |
 | `src/providers/` | 20+ scrapers (`BaseProvider` contract) + WASM decryptors | `src/providers/GEMINI.md` |
 | `src/services/` | Aggregation, **guarded egress**, caching, rewriting, artwork, timing | `src/services/GEMINI.md` |
-| `src/routes/` | HTTP proxy/rewrite layer (byte vs text) | `src/routes/GEMINI.md` |
+| `src/routes/` | HTTP proxy/rewrite layer (byte vs text) and `/api/auth` | `src/routes/GEMINI.md` |
+| `src/auth/` | Optional account SSO, Discord `/token` interaction & token redemption, device tokens (`node:sqlite`) | `docs/GOOGLE_SSO_SETUP.md`, `docs/DISCORD_TOKEN_SETUP.md` |
 | `src/domain/` | `MatchEntity`, `StreamEntity` | `src/services/GEMINI.md` |
 | `src/data/` | Tracked seed/asset JSON — **not** runtime cache | `src/services/GEMINI.md` |
 | `tests/` | 284 Jest suites | `tests/GEMINI.md` |
@@ -501,7 +506,7 @@ no lint** — it builds on the VPS and gates on `node --check dist.next/index.js
 |---|---|
 | **Guarded egress** | `ProviderOutbound`, `SharedOutboundFetch`, `GuardedOutbound`, `GuardedEgressPolicy`, `GuardedCurlClient`, `OutboundUrlGuard`, `RedirectHeaderPolicy`, `ProviderRequestHeaders`, `NativeGuardedFetch`, `NativeGuardedSlot`, `NativeExclusiveSlot`, `NativeSocksConnection`, `IsolatedNativePoolCandidate`, `NativeShutdown`, `ManifestUserAgent` |
 | **Resolver transport** | `ResolverTransportConfig`, `ResolverTransportRuntime`, `ResolverUnixClients`, `ResolverPinnedClients`, `ResolverPinnedIdentity`, `ResolverPublicIdentity`, `ResolverIdentityProvision`, `ResolverTrustPolicy`, `ResolverConflictGate`, `ResolverConflictState`, `ResolverProxyEvents` |
-| **Identity / aggregation** | `MatchAggregator`, `EventSquadIdentity`, `CacheService`, `TeamNameExtractor`, `BroadcasterMatchService`, `ChannelIdentityService` |
+| **Identity / aggregation** | `MatchAggregator`, `MotorsportIdentity`, `EventSquadIdentity`, `CacheService`, `TeamNameExtractor`, `BroadcasterMatchService`, `ChannelIdentityService` |
 | **Stream path** | `StreamResolveCache`, `StreamPolicy`, `HlsRewriteService`, `DashToHlsService`, `SegmentLengthService`, `ByteRangeSigner`, `M3U8ParserService`, `StreamScoringService` |
 | **Telemetry (opt-in)** | `TimingRuntime`, `TimingContext`, `TimingRelations`, `TimingStatistics`, `TimingOutput`, `TimingSnapshotTimer`, `NativeTiming` |
 | **Ops** | `CronService`, `CircuitBreakerService`, `ProviderHealthService`, `WorkerBudget`, `retry` |
@@ -516,7 +521,7 @@ no lint** — it builds on the VPS and gates on `node --check dist.next/index.js
 | A match merged with the wrong event (incl. women's/U21/reserves) | `MatchAggregator._sameEventPre` (`:816`), `_squadsCompatible` (`:352`), `EventSquadIdentity` |
 | A provider returns nothing | that provider file → `BaseProvider` → `dispatchToProvider` (`streams.js:199`) |
 | A request is blocked / 403 / "OutboundBlockedError" | `GuardedOutbound.assertOutboundUrl`, `OutboundUrlGuard`, `GuardedEgressPolicy` |
-| A proxy is not being used | `GuardedEgressPolicy.selectGuardedEgress` (`LEAF_PROXY_URL` / `WARP_PROXY_URL` / `DAMITV_PROXY_URL`) |
+| A proxy is not being used | `GuardedEgressPolicy.selectGuardedEgress` (`WARP_PROXY_URL` / `DAMITV_PROXY_URL`) |
 | Native transport is saturated | `NativeGuardedSlot` (`MAX_SLOTS = 4`), `ERR_OUTBOUND_CAPACITY`, `/api/provider-health` |
 | Streams resolve but nothing plays | resolver transport mode (§6.3) → `routes/manifest.js` → `proxyHeaders` |
 | A stream 403s / token expired | `routes/manifest.js` remint path, `StreamResolveCache._ttlFor` |

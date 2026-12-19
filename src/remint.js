@@ -89,8 +89,8 @@ function mergeRemintedUrl(heldUrl, freshUrl, rck = '') {
       return merged.toString();
     }
 
-    // 3. Streamed.pk / embed.st: Path-token replacement mechanism
-    if (provider === 'streamedpk' || provider === 'embedst' || fresh.pathname.includes('/rtmp/stream/')) {
+    // 3. embed.st: Path-token replacement mechanism
+    if (provider === 'embedst' || fresh.pathname.includes('/rtmp/stream/')) {
       const freshBase = fresh.pathname.replace(/\/playlist\.m3u8.*$/, '');
       const heldSuffix = held.pathname.includes('/rtmp/stream/')
         ? held.pathname.split(/\/rtmp\/stream\/[^/]+\/\d+\/?/)[1]
@@ -141,8 +141,8 @@ function getRemintCacheKey(rck, url) {
       if (bt) return `${rck}:${bt[1].toLowerCase()}`;
     }
 
-    // 3. Streamed.pk / embed.st: Stable key based on stream number
-    if (provider === 'streamedpk' || provider === 'embedst' || u.pathname.includes('/rtmp/stream/')) {
+    // 3. embed.st: Stable key based on stream number
+    if (provider === 'embedst' || u.pathname.includes('/rtmp/stream/')) {
       const spk = u.pathname.match(/\/rtmp\/stream\/[^/]+\/(\d+)\//i);
       if (spk) return `${rck}:${spk[1]}`;
     }
@@ -210,38 +210,41 @@ async function attemptRemint(rck, heldUrl = '') {
 async function attemptRemintInner(rck, heldUrl, startedAt) {
   try {
     if (!rck || typeof rck !== 'string') return null;
-    const candidates = rckCandidates(rck);
-    if (candidates.length === 0) return null;
 
     // Read-only lookup (find by id, no mutation, no sort): the defensive
     // clone inside getMatches() is unnecessary churn on this hot path.
     const _cs = container.resolve('cacheService');
-    const matches = _cs.getMatchesReadOnly ? _cs.getMatchesReadOnly() : _cs.getMatches();
+    const matches = _cs.getMatchesReadOnly
+      ? _cs.getMatchesReadOnly()
+      : (_cs.getMatches ? _cs.getMatches() : []);
     let resolved = null;
+
+    const candidates = rckCandidates(rck);
+    if (candidates.length === 0) return null;
     for (const c of candidates) {
-      const match = matches.find(m => m && m.id === c.matchId);
-      if (!match) continue;
-      const src = (match.sources || []).find(s => {
-        if (!s) return false;
-        const sId = String(s.id);
+        const match = matches.find(m => m && m.id === c.matchId);
+        if (!match) continue;
+        const src = (match.sources || []).find(s => {
+          if (!s) return false;
+          const sId = String(s.id);
+          const cId = String(c.srcId);
+          if (sId === cId) return true;
+          if (cId.startsWith(sId + ':')) return true;
+          if (s.streamId && String(s.streamId) === cId) return true;
+          return false;
+        });
+        if (!src) continue;
+        let remintSrcCandidate = { ...src };
+        const sId = String(src.id);
         const cId = String(c.srcId);
-        if (sId === cId) return true;
-        if (cId.startsWith(sId + ':')) return true;
-        if (s.streamId && String(s.streamId) === cId) return true;
-        return false;
-      });
-      if (!src) continue;
-      let remintSrcCandidate = { ...src };
-      const sId = String(src.id);
-      const cId = String(c.srcId);
-      if (cId.startsWith(sId + ':')) {
-        const subParts = cId.slice(sId.length + 1).split(':');
-        if (subParts[0]) remintSrcCandidate.streamSource = subParts[0];
-        if (subParts[1]) remintSrcCandidate.streamId = subParts[1];
+        if (cId.startsWith(sId + ':')) {
+          const subParts = cId.slice(sId.length + 1).split(':');
+          if (subParts[0]) remintSrcCandidate.streamSource = subParts[0];
+          if (subParts[1]) remintSrcCandidate.streamId = subParts[1];
+        }
+        resolved = { match, src: remintSrcCandidate };
+        break;
       }
-      resolved = { match, src: remintSrcCandidate };
-      break;
-    }
     if (!resolved) return null;
 
     const { resolveSource } = require('./streams');
@@ -312,8 +315,8 @@ async function attemptRemintInner(rck, heldUrl, startedAt) {
           }
         }
 
-        // 3. Streamed.pk / embed.st: Match by stream number
-        if (provider === 'streamedpk' || provider === 'embedst' || heldPath.includes('/rtmp/stream/')) {
+        // 3. embed.st: Match by stream number
+        if (provider === 'embedst' || heldPath.includes('/rtmp/stream/')) {
           const spkMatch = heldPath.match(/\/rtmp\/stream\/[^/]+\/(\d+)\//i);
           if (spkMatch) {
             const streamNum = spkMatch[1];
